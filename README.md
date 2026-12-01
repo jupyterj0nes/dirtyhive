@@ -1,5 +1,7 @@
 # dirtyhive
 
+[![crates.io](https://img.shields.io/crates/v/dirtyhive.svg)](https://crates.io/crates/dirtyhive) [![docs.rs](https://img.shields.io/docsrs/dirtyhive)](https://docs.rs/dirtyhive)
+
 Windows registry hives read the forensic way, in pure Rust. A hive copied from a live
 machine, pulled out of a triage package or carved from an image is usually *dirty*: its last
 writes sit in the transaction logs (`.LOG1` / `.LOG2`), not in the file. The keys and values
