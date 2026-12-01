@@ -27,6 +27,7 @@ Every code `dirtyhive` can record or return, by number. Generated from the sourc
 | `DH021_SAVE_FAILED` | the rebuilt hive could not be written to the path asked for |
 | `DH022_SAVED` | the rebuilt hive (logs applied) was written to disk |
 | `DH023_NOT_DIRTY_LOGS_IGNORED` | the hive is clean, so the transaction logs given or found were not applied (Windows ignores them too) |
+| `DH024_MAP_FAILED` | the clean hive could not be memory-mapped (a file system that does not allow it); it was read into memory instead, same bytes, same result |
 | `DH100_LOG_NOT_FOUND` | the hive is dirty and no .LOG1/.LOG2 was found next to it or under the search root; the hive is read in its on-disk state and the last writes may be missing. Collect the logs with the hive |
 | `DH101_LOG_OPEN_FAILED` | a transaction log was located but could not be read (permissions, a vanished file); the hive is read without it |
 | `DH102_LOG_SIGNATURE_INVALID` | a file named like a transaction log does not start with 'regf': it is not a log (zero-filled, garbage, another format) and is ignored |

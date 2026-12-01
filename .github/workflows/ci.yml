@@ -23,3 +23,6 @@ jobs:
 
       - name: Test
         run: cargo test
+
+      - name: Test with memory-mapped clean hives
+        run: cargo test --features mmap

@@ -68,6 +68,9 @@ pub const HVLE_HEADER_SIZE: u64 = 40;
 pub const HVLE_MAGIC: &[u8; 4] = b"HvLE";
 /// Hive bins are 4 KiB-aligned.
 pub const HBIN_ALIGNMENT: u32 = 4096;
+/// The largest hive bins data a log entry may declare: Windows caps a hive at 2 GiB, and
+/// the replay grows the hive to what an entry says.
+pub const MAX_HBIN_DATA_SIZE: u64 = 2 << 30;
 
 /// Which slot a candidate belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,6 +223,8 @@ pub fn inspect_log_bytes(path: &Path, bytes: &[u8]) -> Result<LogSummary> {
             Some(invalid("zero dirty pages".to_string()))
         } else if hbin_data_size == 0 || !hbin_data_size.is_multiple_of(HBIN_ALIGNMENT) {
             Some(invalid(format!("hbin data size {hbin_data_size} not 4096-aligned")))
+        } else if hbin_data_size as u64 > MAX_HBIN_DATA_SIZE {
+            Some(invalid(format!("hbin data size {hbin_data_size} is larger than any hive")))
         } else if HVLE_HEADER_SIZE + (dirty_pages as u64).saturating_mul(8) > size as u64 {
             Some(invalid(format!("{dirty_pages} page references do not fit in {size} bytes")))
         } else {
@@ -583,10 +588,9 @@ pub fn reconcile_pair(log1: &mut Option<Candidate>, log2: &mut Option<Candidate>
     }
     seqs.sort_unstable();
     seqs.dedup();
-    let mut reachable: Vec<u32> = Vec::new();
+    let mut reachable: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut next = hive.secondary_sequence.wrapping_add(1);
-    while seqs.binary_search(&next).is_ok() {
-        reachable.push(next);
+    while seqs.binary_search(&next).is_ok() && reachable.insert(next) {
         next = next.wrapping_add(1);
     }
     for c in [log1.as_mut(), log2.as_mut()].into_iter().flatten() {

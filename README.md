@@ -92,6 +92,10 @@ Lower layers are public for tools that need them: `header::read_header`, `kind::
 `txlog::{inspect_log, locate_logs, LogTarget}`, `deleted::scan`, `discover::discover` (every
 primary hive under a folder, companion files skipped).
 
+### Large hives: the `mmap` feature
+
+`dirtyhive = { version = "0.2", features = ["mmap"] }` reads a **clean** hive through a memory map instead of a copy: nothing is loaded up front, the system brings in the pages a reader touches and drops them again under memory pressure, so a 500 MB SOFTWARE costs no memory beyond the pages in use and a tool that opens many hives side by side stays small. A dirty hive is always a copy in memory, because its logs are applied to it; a hive given as bytes has no file to map. `OpenOptions::map_clean(false)` reads the file whole even with the feature (evidence on a share that may go away while it is read), `Hive::is_mapped()` says which it was, and `DH024 MAP_FAILED` is recorded when the system refuses the map and the file is read instead.
+
 ## Diagnostics
 
 Each module declares its codes in a range; [`docs/codes.md`](docs/codes.md) lists all of
@@ -124,7 +128,7 @@ happen. Errors returned to the caller are `Error { code, detail }`, displayed as
   writes no log holds named), a
   dirty `Amcache.hve` without logs, clean `SYSTEM` and `SOFTWARE` walked completely, every
   user hive of a triage, and the deleted-cell scan over every hive of `config`.
-- `cargo test --release`, `cargo clippy --all-targets` clean, `#![forbid(unsafe_code)]`.
+- `cargo test --release`, `cargo clippy --all-targets` clean, `#![forbid(unsafe_code)]` (with the `mmap` feature the map of a clean hive is the one `unsafe` block, and the rest is denied it).
 
 ## Known limits
 

@@ -48,17 +48,79 @@ pub mod code {
         SAVE_FAILED = 21, "the rebuilt hive could not be written to the path asked for";
         SAVED = 22, "the rebuilt hive (logs applied) was written to disk";
         NOT_DIRTY_LOGS_IGNORED = 23, "the hive is clean, so the transaction logs given or found were not applied (Windows ignores them too)";
+        MAP_FAILED = 24, "the clean hive could not be memory-mapped (a file system that does not allow it); it was read into memory instead, same bytes, same result";
     }
 }
 
-/// Bytes shared between the parser's cursor and the caller, read-only.
+/// Bytes shared between the parser's cursor and the caller, read-only: a copy in memory
+/// (a dirty hive after its logs, a hive given as bytes) or, with the `mmap` feature, the
+/// clean hive's file mapped.
 #[derive(Clone, Debug)]
-pub struct SharedBytes(Arc<Vec<u8>>);
+pub struct SharedBytes(Arc<Backing>);
+
+#[derive(Debug)]
+enum Backing {
+    Owned(Vec<u8>),
+    #[cfg(feature = "mmap")]
+    Mapped(memmap2::Mmap),
+}
+
+impl SharedBytes {
+    fn owned(bytes: Vec<u8>) -> Self {
+        SharedBytes(Arc::new(Backing::Owned(bytes)))
+    }
+
+    /// The bytes are the file itself, mapped (never without the `mmap` feature).
+    pub fn is_mapped(&self) -> bool {
+        match &*self.0 {
+            Backing::Owned(_) => false,
+            #[cfg(feature = "mmap")]
+            Backing::Mapped(_) => true,
+        }
+    }
+
+    /// Maps a clean hive's file. `None` (with `MAP_FAILED` recorded) when the system
+    /// refuses: the caller reads the file instead.
+    #[cfg(feature = "mmap")]
+    fn map(path: &Path, label: &str) -> Option<Self> {
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                diag::warn(code::MAP_FAILED, format!("{label}: {e}"));
+                return None;
+            }
+        };
+        // SAFETY: the map is read-only, of an evidence copy that nobody writes while it is
+        // analysed. A file cut or a device lost under the map is a fault of the process, as
+        // with any mapped file: tools that read evidence from a share that may go away
+        // open with `OpenOptions::map_clean(false)`.
+        #[allow(unsafe_code)]
+        let mapped = unsafe { memmap2::Mmap::map(&file) };
+        match mapped {
+            Ok(m) => Some(SharedBytes(Arc::new(Backing::Mapped(m)))),
+            Err(e) => {
+                diag::warn(code::MAP_FAILED, format!("{label}: {e}"));
+                None
+            }
+        }
+    }
+}
 
 impl AsRef<[u8]> for SharedBytes {
     fn as_ref(&self) -> &[u8] {
-        &self.0
+        match &*self.0 {
+            Backing::Owned(v) => v,
+            #[cfg(feature = "mmap")]
+            Backing::Mapped(m) => m,
+        }
     }
+}
+
+/// Where the bytes of a hive being opened come from.
+enum Input {
+    Bytes(Vec<u8>),
+    /// A clean hive already mapped: nothing to recover, nothing to copy.
+    Shared(SharedBytes),
 }
 
 /// The parsed hive, as nt_hive2 sees it.
@@ -85,11 +147,15 @@ pub struct OpenOptions {
     pub search_root: Option<PathBuf>,
     /// Scan the free cells for deleted keys and values.
     pub recover_deleted: bool,
+    /// Memory-map a clean hive instead of reading it whole (only with the `mmap`
+    /// feature; ignored without it). A dirty hive is always a copy in memory: its logs
+    /// are applied to it.
+    pub map_clean: bool,
 }
 
 impl Default for OpenOptions {
     fn default() -> Self {
-        OpenOptions { logs: LogPolicy::Auto, search_root: None, recover_deleted: true }
+        OpenOptions { logs: LogPolicy::Auto, search_root: None, recover_deleted: true, map_clean: true }
     }
 }
 
@@ -114,6 +180,12 @@ impl OpenOptions {
     /// Whether to scan for deleted cells.
     pub fn recover_deleted(mut self, yes: bool) -> Self {
         self.recover_deleted = yes;
+        self
+    }
+
+    /// Whether a clean hive is memory-mapped (with the `mmap` feature) or read whole.
+    pub fn map_clean(mut self, yes: bool) -> Self {
+        self.map_clean = yes;
         self
     }
 }
@@ -421,8 +493,15 @@ impl Hive {
         let header = header::read_header(path).map_err(diag::error)?;
         let name = file_name_of(path);
         let (kind, name_kind, header_kind) = classify(&header, &name, &label).map_err(diag::error)?;
+        // A clean hive needs no copy: with the `mmap` feature its file is mapped.
+        #[cfg(feature = "mmap")]
+        if opts.map_clean && !header.is_dirty() && header.checksum_valid() {
+            if let Some(shared) = SharedBytes::map(path, &label) {
+                return Self::assemble(Input::Shared(shared), Some(path), name, header, kind, name_kind, header_kind, opts);
+            }
+        }
         let bytes = std::fs::read(path).map_err(|e| diag::error(crate::err!(code::OPEN_FAILED, "{label}: {e}")))?;
-        Self::assemble(bytes, Some(path), name, header, kind, name_kind, header_kind, opts)
+        Self::assemble(Input::Bytes(bytes), Some(path), name, header, kind, name_kind, header_kind, opts)
     }
 
     /// Opens a hive held in memory. Logs are used only when given with [`LogPolicy::Only`]
@@ -437,12 +516,18 @@ impl Hive {
             return Err(diag::error(crate::err!(code::HEADER_TRUNCATED, "{label} ({} bytes, a primary hive needs {BASE_BLOCK_SIZE})", bytes.len())));
         }
         let (kind, name_kind, header_kind) = classify(&header, name, &label).map_err(diag::error)?;
-        Self::assemble(bytes, None, name.to_string(), header, kind, name_kind, header_kind, opts)
+        Self::assemble(Input::Bytes(bytes), None, name.to_string(), header, kind, name_kind, header_kind, opts)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn assemble(mut bytes: Vec<u8>, path: Option<&Path>, name: String, header: HiveHeader, kind: HiveKind, name_kind: HiveKind, header_kind: HiveKind, opts: &OpenOptions) -> Result<Hive> {
+    fn assemble(input: Input, path: Option<&Path>, name: String, header: HiveHeader, kind: HiveKind, name_kind: HiveKind, header_kind: HiveKind, opts: &OpenOptions) -> Result<Hive> {
         let label = path.map(|p| p.display().to_string()).unwrap_or_else(|| name.clone());
+        // (a mapped hive is clean with a right checksum: none of the branches that
+        // change the bytes below is taken for it)
+        let (mut bytes, premapped) = match input {
+            Input::Bytes(b) => (b, None),
+            Input::Shared(s) => (Vec::new(), Some(s)),
+        };
         let mut info = HiveInfo {
             path: path.map(Path::to_path_buf),
             name,
@@ -458,7 +543,7 @@ impl Hive {
             logs_found: None,
             logs_applied: Vec::new(),
             replay: None,
-            size: bytes.len(),
+            size: premapped.as_ref().map(|s| s.as_ref().len()).unwrap_or(bytes.len()),
         };
 
         if !header.checksum_valid() {
@@ -487,7 +572,7 @@ impl Hive {
             }
         }
 
-        let shared = SharedBytes(Arc::new(bytes));
+        let shared = premapped.unwrap_or_else(|| SharedBytes::owned(bytes));
         let parsed = parse(&shared, &info.header_after, &label).map_err(diag::error)?;
 
         let deleted = if opts.recover_deleted {
@@ -575,6 +660,11 @@ impl Hive {
     /// The hive bytes, logs applied.
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_ref()
+    }
+
+    /// The bytes are the hive's file, memory-mapped (a clean hive, `mmap` feature).
+    pub fn is_mapped(&self) -> bool {
+        self.bytes.is_mapped()
     }
 
     /// The parser's view, for what this crate does not expose.

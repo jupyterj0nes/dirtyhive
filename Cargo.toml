@@ -1,6 +1,6 @@
 [package]
 name = "dirtyhive"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Windows registry hives read the forensic way: locate and apply the transaction logs (.LOG1/.LOG2) of a dirty hive, recover deleted keys and values from the free cells, and hand the clean hive to a parser. Built on nt_hive2."
 authors = ["Tono Diaz (@jupyterj0nes)"]
@@ -18,3 +18,11 @@ nt_hive2 = "4"
 blockcarve = { version = "0.1.2", default-features = false }
 chrono = "0.4"
 walkdir = "2"
+# A clean hive read through a memory map instead of a copy in memory (feature `mmap`).
+memmap2 = { version = "0.9", optional = true }
+
+[features]
+# Clean hives are memory-mapped: nothing is loaded up front, the system brings in the
+# pages a reader touches and drops them under memory pressure. The one place of the
+# crate with `unsafe` (the map itself); without the feature the crate forbids it.
+mmap = ["dep:memmap2"]

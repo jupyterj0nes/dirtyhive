@@ -72,3 +72,50 @@ fn version_and_header_exports() {
     assert_eq!(dirtyhive::filetime_text(FILETIME_2024), "2024-01-17T21:20:00.000000Z");
     assert!(dirtyhive::filetime_to_utc(0).is_none());
 }
+
+/// With the `mmap` feature a clean hive is read through a memory map (nothing is copied),
+/// a dirty one is always a copy with its logs applied, and both read the same; the option
+/// turns the map off.
+#[test]
+fn a_clean_hive_is_mapped_when_the_feature_is_on() {
+    let d = TempDir::new("api_mmap");
+    let mut b = HiveBuilder::software();
+    b.sz(r"Microsoft\Windows\CurrentVersion\Run", "Updater", r"C:\ProgramData\u.exe").sz(r"Gone", "Old", "x").delete_key("Gone");
+    let p = b.write(&d.join("SOFTWARE"));
+    let mut mapped = Hive::open(&p, &OpenOptions::new()).unwrap();
+    assert_eq!(mapped.is_mapped(), cfg!(feature = "mmap"));
+    let mut copied = Hive::open(&p, &OpenOptions::new().map_clean(false)).unwrap();
+    assert!(!copied.is_mapped());
+    assert_eq!(mapped.bytes(), copied.bytes());
+    assert_eq!(mapped.info().size, copied.info().size);
+    let run = r"Microsoft\Windows\CurrentVersion\Run";
+    assert_eq!(mapped.string_value(run, "Updater").unwrap().as_deref(), Some(r"C:\ProgramData\u.exe"));
+    assert_eq!(copied.string_value(run, "Updater").unwrap().as_deref(), Some(r"C:\ProgramData\u.exe"));
+    assert_eq!(mapped.deleted().len(), copied.deleted().len());
+    assert!(!mapped.deleted().is_empty());
+    // a dirty hive is never mapped: its logs are applied to a copy
+    let dirty = b.write_with(&d.join("dirty").join("SOFTWARE"), 8, 7);
+    let h = Hive::open(&dirty, &OpenOptions::new()).unwrap();
+    assert!(!h.is_mapped());
+    assert!(h.info().was_dirty);
+    // and a hive given as bytes has no file to map
+    let h = Hive::from_bytes(b.build(), "SOFTWARE", &OpenOptions::new()).unwrap();
+    assert!(!h.is_mapped());
+    diag::drain();
+}
+
+/// A log entry cannot ask the replay for more memory than a hive can have.
+#[test]
+fn a_log_entry_that_declares_more_than_a_hive_is_refused() {
+    let b = HiveBuilder::software();
+    let hive = b.build_with(5, 4);
+    let mut entry = full_page_entry(6, &b.hbin_region());
+    entry.hbin_data_size = 0xFFFF_F000;
+    let log = build_log(&hive, &[full_page_entry(5, &b.hbin_region()), entry]);
+    let s = dirtyhive::inspect_log_bytes(std::path::Path::new("SOFTWARE.LOG1"), &log).unwrap();
+    // the entry before it stays; the log is cut where the oversized one starts
+    assert_eq!(s.entries.len(), 1, "{s:?}");
+    assert!(s.needs_sanitizing());
+    assert!(s.problems.iter().any(|p| p.to_string().contains("larger than any hive")), "{:?}", s.problems);
+    diag::drain();
+}
