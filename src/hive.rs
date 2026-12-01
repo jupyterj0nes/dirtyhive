@@ -662,6 +662,14 @@ impl Hive {
         self.bytes.as_ref()
     }
 
+    /// The hive taken apart, for a tool that keeps the parser's view as its own value:
+    /// the parsed hive, its bytes (logs applied, shared with the parser, not copied) and
+    /// what is known of it. The deleted-cell scan is dropped (ask for it before, or scan
+    /// the bytes with [`crate::deleted::scan`]).
+    pub fn into_parts(self) -> (Parsed, SharedBytes, HiveInfo) {
+        (self.parsed, self.bytes, self.info)
+    }
+
     /// The bytes are the hive's file, memory-mapped (a clean hive, `mmap` feature).
     pub fn is_mapped(&self) -> bool {
         self.bytes.is_mapped()
