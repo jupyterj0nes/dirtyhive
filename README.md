@@ -25,7 +25,8 @@ analyst needs it:
    limits, and the rebuilt bytes to write to disk.
 4. **Deleted cells.** Walks every hive bin with blockcarve's bounds-checked cell walker and
    returns the deleted keys with their rebuilt paths and values, and the orphan values whose
-   key is gone.
+   key is gone. A free cell is read whole, so what was merged into it comes back too, marked
+   `interior` (less certain than a record that is still a cell of its own).
 
 Every degraded path records a diagnostic with a stable code (`DH###_NAME`) and the work goes
 on with what is there: a dirty hive without logs is still read, a log with a damaged tail is

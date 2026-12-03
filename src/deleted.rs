@@ -3,7 +3,10 @@
 //! When a key or value is deleted, Windows only flips the sign of its cell size: the bytes
 //! stay until the space is reused. The walk over every hive bin is `blockcarve::hive_cells`
 //! (shared with caarea, faramir and masstin), which trusts no count or offset without
-//! checking it, because free cells may hold garbage. This module gives the result the
+//! checking it, because free cells may hold garbage. A free cell is read whole: the keys
+//! and values that were merged into it, or left behind when part of it was used again, are
+//! recovered too, under stricter checks, and marked `interior` so a caller can say they
+//! are less certain than a record that is still a cell of its own. This module gives the result the
 //! crate's shape: typed data, timestamps, the path rebuilt through the parent chain, and
 //! the codes.
 
@@ -47,6 +50,9 @@ pub struct DeletedValue {
     pub data_lost: bool,
     /// Offset of the value cell, relative to the hive bins.
     pub offset: u32,
+    /// Found inside a free cell (or in what was left of a bin whose chain of cells broke),
+    /// not as a cell of its own.
+    pub interior: bool,
 }
 
 /// A deleted key with its values.
@@ -66,6 +72,9 @@ pub struct DeletedKey {
     pub parent_offset: u32,
     /// The values still attached to it.
     pub values: Vec<DeletedValue>,
+    /// Found inside a free cell (or in what was left of a bin whose chain of cells broke),
+    /// not as a cell of its own.
+    pub interior: bool,
 }
 
 impl DeletedKey {
@@ -99,6 +108,10 @@ pub struct DeletedStats {
     pub deleted_values: usize,
     /// Deleted values without a key.
     pub orphan_values: usize,
+    /// Of the deleted keys and orphan values, the ones found inside a free cell.
+    pub interior: usize,
+    /// Bins whose chain of cells broke before the end.
+    pub broken_bins: usize,
     /// The scan did not run.
     pub skipped: bool,
 }
@@ -112,7 +125,7 @@ pub struct DeletedScan {
     pub entries: Vec<Deleted>,
 }
 
-fn value_from(v: blockcarve::hive_cells::RawValue, key_path: Option<&str>) -> DeletedValue {
+fn value_from(v: blockcarve::hive_cells::RawValue, key_path: Option<&str>, interior: bool) -> DeletedValue {
     let kind = ValueType(v.data_type);
     let (data, data_lost) = match &v.data {
         Some(raw) => (Data::from_raw(kind, raw), false),
@@ -122,7 +135,7 @@ fn value_from(v: blockcarve::hive_cells::RawValue, key_path: Option<&str>) -> De
         }
     };
     let name = if v.name.is_empty() { crate::value::DEFAULT_VALUE_NAME.to_string() } else { v.name };
-    DeletedValue { key_path: key_path.map(|s| s.to_string()), name, kind, data, data_lost, offset: v.offset }
+    DeletedValue { key_path: key_path.map(|s| s.to_string()), name, kind, data, data_lost, offset: v.offset, interior }
 }
 
 /// Walks every hive bin of `bytes` (a whole hive, logs applied) and classifies its cells.
@@ -139,11 +152,14 @@ pub fn scan(bytes: &[u8]) -> Result<DeletedScan, crate::diag::Error> {
     out.stats.bins = raw.bins;
     out.stats.cells = raw.cells;
     out.stats.live_keys = raw.live_keys;
+    out.stats.broken_bins = raw.broken_bins;
+    let inside = raw.interior;
     let mut keys: Vec<DeletedKey> = raw
         .deleted_keys
         .into_iter()
         .map(|dk| {
-            let values: Vec<DeletedValue> = dk.values.into_iter().map(|v| value_from(v, Some(&dk.path))).collect();
+            let interior = inside.contains(&dk.key.offset);
+            let values: Vec<DeletedValue> = dk.values.into_iter().map(|v| value_from(v, Some(&dk.path), interior)).collect();
             if dk.path.starts_with(BROKEN_CHAIN_PREFIX) {
                 diag::info(code::CELLS_CHAIN_BROKEN, format!("{} at {:#x}", dk.path, dk.key.offset));
             }
@@ -155,15 +171,24 @@ pub fn scan(bytes: &[u8]) -> Result<DeletedScan, crate::diag::Error> {
                 offset: dk.key.offset,
                 parent_offset: dk.key.parent,
                 values,
+                interior,
             }
         })
         .collect();
     keys.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()).then(a.offset.cmp(&b.offset)));
-    let mut orphans: Vec<DeletedValue> = raw.orphan_values.into_iter().map(|v| value_from(v, None)).collect();
+    let mut orphans: Vec<DeletedValue> = raw
+        .orphan_values
+        .into_iter()
+        .map(|v| {
+            let interior = inside.contains(&v.offset);
+            value_from(v, None, interior)
+        })
+        .collect();
     orphans.sort_by_key(|v| v.offset);
     out.stats.deleted_keys = keys.len();
     out.stats.deleted_values = keys.iter().map(|k| k.values.len()).sum();
     out.stats.orphan_values = orphans.len();
+    out.stats.interior = keys.iter().filter(|k| k.interior).count() + orphans.iter().filter(|v| v.interior).count();
     for k in &keys {
         diag::info(code::CELLS_DELETED_KEY, format!("{} ({} value(s)) at {:#x}", k.path, k.values.len(), k.offset));
     }
@@ -274,6 +299,37 @@ mod tests {
         assert_eq!(s.orphans().count(), 0, "values of a deleted key are not orphans");
         assert_eq!(s.stats.deleted_values, 3);
         assert_eq!(s.values().count(), 3);
+    }
+
+    /// Two values freed side by side are one free cell: the second is inside it, and
+    /// comes back marked as such.
+    #[test]
+    fn a_record_inside_a_merged_free_cell_is_recovered_and_marked() {
+        let mut b = HiveBuilder::software();
+        b.sz(RUN, "Keep", r"C:\keep.exe").deleted_sz(RUN, "First", r"C:irst.exe").deleted_sz(RUN, "Second", r"C:\second.exe");
+        let mut bytes = b.build();
+        let before = scan(&bytes).unwrap();
+        let (first, second) = {
+            let o: Vec<&DeletedValue> = before.orphans().collect();
+            assert_eq!(o.len(), 2);
+            assert!(o.iter().all(|v| !v.interior), "each is a cell of its own");
+            assert_eq!(before.stats.interior, 0);
+            (o[0].offset as usize, o[1].offset as usize)
+        };
+        // the cell of the first swallows everything up to the end of the second
+        let at = |off: usize| BASE_BLOCK_SIZE + off;
+        let second_size = i32::from_le_bytes(bytes[at(second)..at(second) + 4].try_into().unwrap()).unsigned_abs() as usize;
+        let merged = (second + second_size - first) as i32;
+        bytes[at(first)..at(first) + 4].copy_from_slice(&merged.to_le_bytes());
+        let after = scan(&bytes).unwrap();
+        let o: Vec<&DeletedValue> = after.orphans().collect();
+        assert_eq!(o.len(), 2, "nothing is lost by the merge");
+        let inside = o.iter().find(|v| v.name == "Second").unwrap();
+        assert!(inside.interior);
+        assert_eq!(inside.data, Data::Sz(r"C:\second.exe".into()));
+        assert!(!o.iter().find(|v| v.name == "First").unwrap().interior);
+        assert_eq!(after.stats.interior, 1);
+        assert_eq!(after.stats.broken_bins, 0);
     }
 
     #[test]

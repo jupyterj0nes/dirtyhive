@@ -1,6 +1,6 @@
 [package]
 name = "dirtyhive"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Windows registry hives read the forensic way: locate and apply the transaction logs (.LOG1/.LOG2) of a dirty hive, recover deleted keys and values from the free cells, and hand the clean hive to a parser. Built on nt_hive2."
 authors = ["Tono Diaz (@jupyterj0nes)"]
@@ -15,7 +15,7 @@ readme = "README.md"
 nt_hive2 = "4"
 # Shared with the rest of the family: transaction-log replay (HvLE and DIRT) and the
 # bounds-checked cell walker that finds deleted keys and values.
-blockcarve = { version = "0.1.2", default-features = false }
+blockcarve = { version = "0.1.3", default-features = false }
 chrono = "0.4"
 walkdir = "2"
 # A clean hive read through a memory map instead of a copy in memory (feature `mmap`).
